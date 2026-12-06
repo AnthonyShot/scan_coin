@@ -1,0 +1,68 @@
+name: Coinalyze Altcoin OI Scanner
+
+on:
+  # 每小时第 5 分钟自动运行一次（避开整点 K 线刚切换瞬间，且本机关机照常云端执行）
+  schedule:
+    - cron: "5 * * * *"
+
+  # 支持在 GitHub 网页端手动点击 "Run workflow" 立即运行/测试连通性
+  workflow_dispatch:
+    inputs:
+      test_push_top:
+        description: "测试模式：若当前无 ≥5x 币种，是否推送 OI CHG 4H 前 5 名测试 TG 频道？"
+        required: false
+        default: false
+        type: boolean
+      min_multiple:
+        description: "触发推送的最小 1D/2D 持仓增长倍数（默认 5.0）"
+        required: false
+        default: "5.0"
+        type: string
+
+concurrency:
+  group: coinalyze-oi-scanner
+  cancel-in-progress: false
+
+jobs:
+  scan-and-notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore deduplication state cache
+        uses: actions/cache/restore@v4
+        with:
+          path: state/sent_cache.json
+          key: oi-scanner-state-${{ github.run_id }}
+          restore-keys: |
+            oi-scanner-state-
+
+      - name: Run Coinalyze OI Scanner
+        env:
+          COINALYZE_API_KEY: ${{ secrets.COINALYZE_API_KEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ vars.TG_CHAT_ID || '-1003878866306' }}
+          MIN_MARKET_CAP_USD: ${{ vars.MIN_MARKET_CAP_USD || '5000000' }}
+          MIN_OI_MULTIPLE: ${{ inputs.min_multiple || vars.MIN_OI_MULTIPLE || '5.0' }}
+          COOLDOWN_HOURS: ${{ vars.COOLDOWN_HOURS || '12' }}
+          TEST_PUSH_TOP: ${{ inputs.test_push_top || false }}
+        run: python scanner.py
+
+      - name: Save deduplication state cache
+        if: success() && hashFiles('state/sent_cache.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state/sent_cache.json
+          key: oi-scanner-state-${{ github.run_id }}
