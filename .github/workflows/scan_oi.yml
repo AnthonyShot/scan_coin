@@ -1,17 +1,17 @@
 name: Coinalyze Altcoin OI Scanner
 
 on:
-  # 每小时第 5 分钟自动运行一次（避开整点 K 线刚切换瞬间，且本机关机照常云端执行）
+  # 每小时第 5 分钟自动运行一次（仅当 Top 20 中有 >=5x 新币种时推送，平时静默不刷屏）
   schedule:
     - cron: "5 * * * *"
 
-  # 支持在 GitHub 网页端手动点击 "Run workflow" 立即运行/测试连通性
+  # 手动点击 "Run workflow" 触发（默认开启测试连通预览，若暂无 >=5x 币种也会推前 5 名供确认 TG 正常）
   workflow_dispatch:
     inputs:
       test_push_top:
-        description: "测试模式：若当前无 ≥5x 币种，是否推送 OI CHG 4H 前 5 名测试 TG 频道？"
+        description: "测试模式：若前 20 名中暂无 ≥5x 币种，是否推送前 5 名到 TG 频道？"
         required: false
-        default: false
+        default: true
         type: boolean
       min_multiple:
         description: "触发推送的最小 1D/2D 持仓增长倍数（默认 5.0）"
@@ -26,7 +26,8 @@ concurrency:
 jobs:
   scan-and-notify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 严格限制总运行时间不超过 5 分钟（优化后常规耗时约 1~2 分钟）
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -61,10 +62,11 @@ jobs:
           COINALYZE_API_KEY: ${{ secrets.COINALYZE_API_KEY }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ vars.TG_CHAT_ID || '-1003878866306' }}
+          TOP_N_CANDIDATES: ${{ vars.TOP_N_CANDIDATES || '20' }}
           MIN_MARKET_CAP_USD: ${{ vars.MIN_MARKET_CAP_USD || '5000000' }}
           MIN_OI_MULTIPLE: ${{ inputs.min_multiple || vars.MIN_OI_MULTIPLE || '5.0' }}
           COOLDOWN_HOURS: ${{ vars.COOLDOWN_HOURS || '12' }}
-          TEST_PUSH_TOP: ${{ inputs.test_push_top || false }}
+          TEST_PUSH_TOP: ${{ github.event_name == 'workflow_dispatch' && inputs.test_push_top || false }}
         run: python scanner.py
 
       - name: Save deduplication state cache

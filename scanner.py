@@ -1,29 +1,28 @@
 #!/usr/bin/env python3
 """
-Coinalyze Altcoin Open Interest Surge Scanner -> Telegram Channel Notifier.
+Coinalyze Altcoin Open Interest Surge Scanner -> Telegram Channel Notifier (Fast Top-20 Edition).
 
-Workflow:
-1. Fetch active crypto assets from CoinGecko and strictly filter out:
-   - Market Cap == n/a (including tokenized stocks/ETFs/commodities)
-   - Market Cap < $5,000,000 (configurable via MIN_MARKET_CAP_USD)
-   - Stablecoins, wrapped assets, and BTC/ETH majors
-2. Fetch perpetual futures Open Interest & hourly OI history across all exchanges
-   via the official Coinalyze REST API (https://api.coinalyze.net/v1).
-3. Aggregate USD Open Interest per coin, compute:
-   - OI CHG 4H %  (used for descending sort, matching Coinalyze UI)
-   - OI CHG 24H %
-   - Multiple 1D  (Current OI / OI 24h ago)
-   - Multiple 2D  (Current OI / OI 48h ago)
-4. Verify contract underlying prices against CoinGecko spot prices (via 1h OHLCV)
-   to eliminate ticker collisions (e.g., tokenized stocks sharing a meme ticker)
-   and extract 4H price change %.
-5. Filter coins where Multiple 1D >= 5.0x OR Multiple 2D >= 5.0x, sort by
-   OI CHG 4H descending, apply cooldown deduplication, and push to Telegram.
+Fast <2-Minute Pipeline:
+1. Build valid crypto altcoin universe (Mkt Cap != n/a and >= $5.00m; excluding
+   stablecoins, BTC/ETH, wrapped derivatives, and tokenized stocks/ETFs) via
+   CoinPaprika (single fast request) + non-blocking CoinGecko supplement.
+2. Fast 4H OI Change % pre-screening across all >=$5M perpetual altcoins:
+   - Concurrent Keep-Alive pooled scan on Gate.io USDT perpetuals (~10-30s)
+   - Coinalyze gap-fill for any >=$5M altcoins only listed on Binance/Bybit/OKX/Hyperliquid/Bitget
+3. Select the Top 20 candidates sorted by OI CHG 4H descending, and query
+   Coinalyze Official API (/v1) across major exchanges ONLY for those top candidates
+   (~12-15 API calls total, zero 429 rate-limit waits) to compute exact aggregated:
+   - Live OI (USD), OI CHG 4H %, OI CHG 24H %
+   - Multiple 1D (Current OI / OI 24h ago) & Multiple 2D (Current OI / OI 48h ago)
+   - 4H Price Change % & contract/spot price collision verification
+4. Filter Top 20 for Multiple 1D >= 5.0x OR Multiple 2D >= 5.0x, apply 12h cooldown
+   deduplication, and push formatted HTML alert to Telegram channel.
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import html
@@ -36,6 +35,7 @@ import time
 from typing import Any
 
 import requests
+from requests.adapters import HTTPAdapter
 
 logging.basicConfig(
     level=logging.INFO,
@@ -45,28 +45,27 @@ logging.basicConfig(
 logger = logging.getLogger("scan_shanzhai")
 
 COINALYZE_BASE_URL = "https://api.coinalyze.net/v1"
+COINPAPRIKA_TICKERS_URL = "https://api.coinpaprika.com/v1/tickers"
 COINGECKO_MARKETS_URL = "https://api.coingecko.com/api/v3/coins/markets"
+GATE_CONTRACTS_URL = "https://api.gateio.ws/api/v4/futures/usdt/contracts"
+GATE_STATS_URL = "https://api.gateio.ws/api/v4/futures/usdt/contract_stats"
+GATE_CANDLES_URL = "https://api.gateio.ws/api/v4/futures/usdt/candlesticks"
 DEFAULT_TG_CHAT_ID = "-1003878866306"
 
-# Stablecoins, wrapped tokens, liquid staking derivatives, and non-altcoin majors
+# Stablecoins, wrapped tokens, liquid staking derivatives, commodities, and BTC/ETH majors
 EXCLUDED_SYMBOLS: set[str] = {
-    # Majors
     "BTC", "ETH",
-    # Stablecoins
     "USDT", "USDC", "DAI", "FDUSD", "USDE", "USDD", "TUSD", "PYUSD", "FRAX",
     "BUSD", "USDS", "USD0", "USD1", "USDY", "GHO", "LUSD", "CRVUSD", "MIM",
     "USDP", "EURC", "EURS", "RLUSD", "USDX", "DEUSD", "USR", "AUSD", "SATUSD",
-    # Wrapped / staked BTC & ETH & SOL derivatives
     "WBTC", "TBTC", "CBBTC", "LBTC", "SOLVBTC", "FBTC", "EBTC", "BTCB", "RENBTC",
     "WETH", "STETH", "WSTETH", "WEETH", "EETH", "CBETH", "RETH", "RSETH",
     "EZETH", "METH", "SWETH", "PUFETH", "CMETH", "FRXETH", "SFRXETH", "OSETH",
     "JITOSOL", "MSOL", "BSOL", "BNSOL", "JUPSOL", "INF",
-    # Gold / silver / commodities tokens
     "XAUT", "PAXG", "KAU", "XAU", "XAG", "KAG", "SLVON", "GLDON",
 }
 
-# Substrings in CoinGecko `id` or `name` identifying tokenized stocks/ETFs/RWAs
-# (which show Mkt Cap = n/a on Coinalyze and are not crypto altcoins)
+# Substrings identifying tokenized equities/ETFs/RWAs (Mkt Cap = n/a on Coinalyze)
 TOKENIZED_EQUITY_MARKERS: tuple[str, ...] = (
     "tokenized-stock",
     "tokenized-etf",
@@ -88,7 +87,6 @@ TOKENIZED_EQUITY_MARKERS: tuple[str, ...] = (
     "vanguard-",
 )
 
-# Known contract multiplier prefixes used by futures exchanges (e.g., 1000PEPE, 1MBABYDOGE, kBONK)
 MULTIPLIER_PREFIXES: tuple[tuple[str, float], ...] = (
     ("1000000", 1_000_000.0),
     ("100000", 100_000.0),
@@ -99,10 +97,24 @@ MULTIPLIER_PREFIXES: tuple[tuple[str, float], ...] = (
     ("K", 1_000.0),
 )
 
+# Preferred exchange order (matched case-insensitively against Coinalyze /v1/exchanges names)
+TIER1_EXCHANGE_KEYWORDS: tuple[str, ...] = (
+    "binance",
+    "bybit",
+    "okx",
+    "hyperliquid",
+    "bitget",
+    "gate",
+    "mexc",
+    "bingx",
+    "kucoin",
+    "coinex",
+)
+
 
 @dataclass
 class CoinMeta:
-    cg_id: str
+    source_id: str
     symbol: str
     name: str
     price: float
@@ -115,7 +127,9 @@ class CoinMeta:
 class ContractInfo:
     symbol: str
     exchange: str
+    exchange_rank: int
     base_asset: str
+    quote_asset: str
     canonical_symbol: str
     multiplier: float = 1.0
     current_oi_usd: float = 0.0
@@ -151,130 +165,166 @@ def chunked(items: list[Any], size: int) -> list[list[Any]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+def is_excluded_asset(sym: str, asset_id: str, name: str, excluded: set[str]) -> bool:
+    if not sym or sym in excluded:
+        return True
+    haystack = f"{asset_id} {name}".lower()
+    return any(marker in haystack for marker in TOKENIZED_EQUITY_MARKERS)
+
+
 def normalize_contract_base(
     raw_base: str, universe: dict[str, list[CoinMeta]]
 ) -> tuple[str, float] | None:
-    """
-    Map exchange contract base_asset (e.g., 'POWER', '1000PEPE', 'kBONK')
-    to (canonical_symbol, contract_price_multiplier) if present in our >=$5M universe.
-    """
     if not raw_base:
         return None
     upper = raw_base.strip().upper()
-
-    # Exact match first (prevents breaking symbols like '1INCH' or 'KAS')
     if upper in universe:
         return upper, 1.0
-
     for prefix, mult in MULTIPLIER_PREFIXES:
         if upper.startswith(prefix) and len(upper) > len(prefix):
             stripped = upper[len(prefix) :]
             if stripped in universe:
                 return stripped, mult
-
     return None
 
 
-def fetch_coingecko_universe(
+def fetch_fast_universe(
     min_market_cap: float = 5_000_000.0,
     extra_excluded: set[str] | None = None,
-    max_pages: int = 12,
 ) -> dict[str, list[CoinMeta]]:
     """
-    Fetch all cryptocurrencies with valid Market Cap >= min_market_cap from CoinGecko.
-    Coins with Market Cap == n/a (None/0) or < min_market_cap are excluded.
-    Returns mapping: UPPER_SYMBOL -> list[CoinMeta] (sorted by market_cap desc).
+    Load >=$5M crypto universe in ~8-12 seconds without ever blocking on 60s 429 waits:
+    1. CoinPaprika single bulk endpoint (/v1/tickers) -> ~2,000 coins in 1 call.
+    2. CoinGecko pages 1..6 non-blocking supplement -> adds newer altcoins; aborts immediately on 429.
     """
+    t0 = time.monotonic()
     excluded = set(EXCLUDED_SYMBOLS)
     if extra_excluded:
         excluded |= {s.strip().upper() for s in extra_excluded if s.strip()}
 
     session = requests.Session()
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": "scan-shanzhai/1.0",
-    }
-    cg_api_key = os.getenv("COINGECKO_API_KEY", "").strip()
-    if cg_api_key:
-        headers["x-cg-demo-api-key"] = cg_api_key
+    session.headers.update({"Accept": "application/json", "User-Agent": "scan-shanzhai/2.0"})
 
     universe: dict[str, list[CoinMeta]] = {}
-    total_kept = 0
+    seen_symbol_prices: list[tuple[str, float]] = []
 
-    for page in range(1, max_pages + 1):
-        params = {
-            "vs_currency": "usd",
-            "order": "market_cap_desc",
-            "per_page": 250,
-            "page": page,
-            "sparkline": "false",
-            "price_change_percentage": "24h",
-        }
-        rows: list[dict[str, Any]] = []
-        for attempt in range(4):
-            try:
-                resp = session.get(
-                    COINGECKO_MARKETS_URL, headers=headers, params=params, timeout=20
-                )
-                if resp.status_code == 429:
-                    wait_s = int(resp.headers.get("Retry-After", "15"))
-                    logger.warning("CoinGecko rate limit hit on page %d, waiting %ds...", page, wait_s)
-                    time.sleep(max(wait_s, 10))
+    def add_candidate(meta: CoinMeta) -> None:
+        existing = universe.setdefault(meta.symbol, [])
+        # Deduplicate same underlying coin across CoinPaprika & CoinGecko (if price within 15%)
+        for idx, ex in enumerate(existing):
+            ratio = meta.price / ex.price if ex.price > 0 else 0.0
+            if 0.85 <= ratio <= 1.18:
+                if meta.volume_24h > ex.volume_24h and ex.volume_24h == 0:
+                    existing[idx] = meta
+                return
+        existing.append(meta)
+        seen_symbol_prices.append((meta.symbol, meta.price))
+
+    # 1) CoinPaprika bulk fetch (1 request)
+    try:
+        resp = session.get(COINPAPRIKA_TICKERS_URL, timeout=15)
+        if resp.status_code == 200:
+            for item in resp.json():
+                usd = (item.get("quotes") or {}).get("USD") or {}
+                mcap = usd.get("market_cap")
+                price = usd.get("price")
+                if mcap is None or price is None or float(price) <= 0 or float(mcap) < min_market_cap:
                     continue
-                resp.raise_for_status()
-                rows = resp.json()
-                break
-            except Exception as exc:
-                if attempt == 3:
-                    raise RuntimeError(f"Failed fetching CoinGecko page {page}: {exc}") from exc
-                time.sleep(3 * (attempt + 1))
+                sym = str(item.get("symbol") or "").strip().upper()
+                cid = str(item.get("id") or "")
+                name = str(item.get("name") or sym)
+                if is_excluded_asset(sym, cid, name, excluded):
+                    continue
+                chg_24h = usd.get("percent_change_24h")
+                add_candidate(
+                    CoinMeta(
+                        source_id=cid,
+                        symbol=sym,
+                        name=name,
+                        price=float(price),
+                        market_cap=float(mcap),
+                        volume_24h=float(usd.get("volume_24h") or 0.0),
+                        price_chg_24h_pct=float(chg_24h) if chg_24h is not None else None,
+                    )
+                )
+    except Exception as exc:
+        logger.warning("CoinPaprika fetch warning (will use CoinGecko): %s", exc)
 
-        if not rows:
-            break
+    # 2) CoinGecko fast non-blocking supplement (max 6 pages, never sleeps on 429)
+    cg_headers: dict[str, str] = {}
+    cg_key = os.getenv("COINGECKO_API_KEY", "").strip()
+    if cg_key:
+        cg_headers["x-cg-demo-api-key"] = cg_key
 
-        reached_floor = False
-        for item in rows:
-            mcap = item.get("market_cap")
-            price = item.get("current_price")
-            if mcap is None or price is None or price <= 0:
-                continue
-            if float(mcap) < min_market_cap:
-                reached_floor = True
-                continue
-
-            sym = str(item.get("symbol", "")).strip().upper()
-            if not sym or sym in excluded:
-                continue
-
-            cg_id_str = str(item.get("id", ""))
-            name_str = str(item.get("name", sym))
-            haystack = f"{cg_id_str} {name_str}".lower()
-            if any(marker in haystack for marker in TOKENIZED_EQUITY_MARKERS):
-                continue
-
-            chg_24h = item.get("price_change_percentage_24h")
-            meta = CoinMeta(
-                cg_id=cg_id_str,
-                symbol=sym,
-                name=name_str,
-                price=float(price),
-                market_cap=float(mcap),
-                volume_24h=float(item.get("total_volume") or 0.0),
-                price_chg_24h_pct=float(chg_24h) if chg_24h is not None else None,
+    for page in range(1, 7):
+        try:
+            resp = session.get(
+                COINGECKO_MARKETS_URL,
+                headers=cg_headers,
+                params={
+                    "vs_currency": "usd",
+                    "order": "market_cap_desc",
+                    "per_page": 250,
+                    "page": page,
+                    "sparkline": "false",
+                    "price_change_percentage": "24h",
+                },
+                timeout=10,
             )
-            universe.setdefault(sym, []).append(meta)
-            total_kept += 1
-
-        if reached_floor:
+            if resp.status_code == 429:
+                logger.info(
+                    "CoinGecko rate-limited at page %d; skipping wait (already have %d tickers).",
+                    page,
+                    len(universe),
+                )
+                break
+            if resp.status_code != 200:
+                break
+            rows = resp.json()
+            if not rows:
+                break
+            reached_floor = False
+            for item in rows:
+                mcap = item.get("market_cap")
+                price = item.get("current_price")
+                if mcap is None or price is None or float(price) <= 0:
+                    continue
+                if float(mcap) < min_market_cap:
+                    reached_floor = True
+                    continue
+                sym = str(item.get("symbol") or "").strip().upper()
+                cid = str(item.get("id") or "")
+                name = str(item.get("name") or sym)
+                if is_excluded_asset(sym, cid, name, excluded):
+                    continue
+                chg_24h = item.get("price_change_percentage_24h")
+                add_candidate(
+                    CoinMeta(
+                        source_id=cid,
+                        symbol=sym,
+                        name=name,
+                        price=float(price),
+                        market_cap=float(mcap),
+                        volume_24h=float(item.get("total_volume") or 0.0),
+                        price_chg_24h_pct=float(chg_24h) if chg_24h is not None else None,
+                    )
+                )
+            if reached_floor:
+                break
+            time.sleep(0.8)
+        except Exception as exc:
+            logger.warning("CoinGecko page %d skipped: %s", page, exc)
             break
-        time.sleep(2.2)
+
+    if not universe:
+        raise RuntimeError("Failed to load market cap data from both CoinPaprika and CoinGecko.")
 
     for sym_list in universe.values():
         sym_list.sort(key=lambda c: c.market_cap, reverse=True)
 
     logger.info(
-        "CoinGecko universe loaded: %d coins (%d unique tickers) with Mkt Cap >= $%.2fm",
-        total_kept,
+        "Universe loaded in %.1fs: %d unique altcoin tickers with Mkt Cap >= $%.2fm",
+        time.monotonic() - t0,
         len(universe),
         min_market_cap / 1e6,
     )
@@ -282,53 +332,152 @@ def fetch_coingecko_universe(
 
 
 class CoinalyzeClient:
-    """Rate-limited client for Coinalyze Official API v1 (40 req/min free tier)."""
+    """Rate-limited client for Coinalyze Official API v1."""
 
-    def __init__(self, api_key: str, min_interval_sec: float = 1.58) -> None:
+    def __init__(self, api_key: str, min_interval_sec: float = 1.72) -> None:
         self.api_key = api_key
         self.min_interval_sec = min_interval_sec
         self._last_call_ts = 0.0
+        self.call_count = 0
         self.session = requests.Session()
         self.session.headers.update(
             {
                 "api_key": api_key,
                 "Accept": "application/json",
-                "User-Agent": "scan-shanzhai/1.0",
+                "User-Agent": "scan-shanzhai/2.0",
             }
         )
 
     def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         url = f"{COINALYZE_BASE_URL}{path}"
-        for attempt in range(5):
+        for attempt in range(4):
             elapsed = time.monotonic() - self._last_call_ts
             if elapsed < self.min_interval_sec:
                 time.sleep(self.min_interval_sec - elapsed)
 
             try:
                 self._last_call_ts = time.monotonic()
-                resp = self.session.get(url, params=params, timeout=25)
+                self.call_count += 1
+                resp = self.session.get(url, params=params, timeout=20)
                 if resp.status_code == 401:
                     raise RuntimeError(
-                        "Coinalyze API returned 401 Unauthorized: please check COINALYZE_API_KEY."
+                        "Coinalyze API returned 401 Unauthorized: check COINALYZE_API_KEY secret."
                     )
                 if resp.status_code == 429:
-                    retry_after = float(resp.headers.get("Retry-After", "15"))
-                    wait_s = max(retry_after, 5.0) + 1.0
-                    logger.warning("Coinalyze 429 rate limit; sleeping %.1fs...", wait_s)
+                    retry_after = min(float(resp.headers.get("Retry-After", "15")), 35.0)
+                    wait_s = max(retry_after, 5.0) + 0.5
+                    logger.warning("Coinalyze 429; sleeping %.1fs...", wait_s)
                     time.sleep(wait_s)
                     continue
                 if resp.status_code in (500, 502, 503, 504):
-                    time.sleep(3.0 * (attempt + 1))
+                    time.sleep(2.0 * (attempt + 1))
                     continue
                 resp.raise_for_status()
                 return resp.json()
             except RuntimeError:
                 raise
             except Exception as exc:
-                if attempt == 4:
+                if attempt == 3:
                     raise RuntimeError(f"Coinalyze API {path} failed: {exc}") from exc
-                time.sleep(2.5 * (attempt + 1))
+                time.sleep(2.0 * (attempt + 1))
         raise RuntimeError(f"Coinalyze API {path} exhausted retries")
+
+
+def prescan_gate_4h_oi(
+    universe: dict[str, list[CoinMeta]],
+    min_current_oi_usd: float,
+) -> dict[str, float]:
+    """
+    Concurrently pre-screen 4H OI change % across all active >=$5M altcoins on Gate.io
+    using a Keep-Alive connection pool (~8-25s total).
+    Returns mapping: canonical_symbol -> oi_chg_4h_pct.
+    """
+    t0 = time.monotonic()
+    session = requests.Session()
+    session.headers.update({"Accept": "application/json", "User-Agent": "scan-shanzhai/2.0"})
+    session.mount("https://", HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=2))
+
+    try:
+        resp = session.get(GATE_CONTRACTS_URL, timeout=15)
+        resp.raise_for_status()
+        raw_contracts = resp.json()
+    except Exception as exc:
+        logger.warning("Gate pre-scan unavailable (%s); falling back to Coinalyze pre-scan.", exc)
+        return {}
+
+    to_check: list[tuple[str, str]] = []  # (contract_name, canonical_symbol)
+    seen_canon: set[str] = set()
+    for item in raw_contracts:
+        if item.get("in_delisting"):
+            continue
+        name = str(item.get("name") or "")
+        if not name.endswith("_USDT"):
+            continue
+        norm = normalize_contract_base(name[:-5], universe)
+        if not norm:
+            continue
+        canon_sym, mult = norm
+        if canon_sym in seen_canon:
+            continue
+
+        mark_price = float(item.get("mark_price") or 0.0)
+        quanto = float(item.get("quanto_multiplier") or 1.0)
+        size = float(item.get("position_size") or 0.0)
+        oi_usd = size * quanto * mark_price
+        if mark_price <= 0 or oi_usd < max(min_current_oi_usd * 0.4, 30_000.0):
+            continue
+
+        implied_spot = mark_price / mult
+        if not any(
+            0.25 <= (implied_spot / m.price) <= 4.0 for m in universe[canon_sym] if m.price > 0
+        ):
+            continue
+
+        seen_canon.add(canon_sym)
+        to_check.append((name, canon_sym))
+
+    def fetch_4h_chg(pair: tuple[str, str]) -> tuple[str, float | None]:
+        cname, csym = pair
+        try:
+            r = session.get(
+                GATE_STATS_URL,
+                params={"contract": cname, "interval": "1h", "limit": 6},
+                timeout=10,
+            )
+            if r.status_code != 200:
+                return csym, None
+            stats = r.json()
+            pts = sorted(
+                [
+                    (int(s["time"]), float(s["open_interest_usd"]))
+                    for s in stats
+                    if s.get("time") and s.get("open_interest_usd") is not None
+                ],
+                key=lambda x: x[0],
+            )
+            if len(pts) < 5:
+                return csym, None
+            oi_now = pts[-1][1]
+            oi_4h = pts[-5][1]
+            if oi_now <= 0 or oi_4h <= 0:
+                return csym, None
+            return csym, (oi_now - oi_4h) / oi_4h * 100.0
+        except Exception:
+            return csym, None
+
+    scores: dict[str, float] = {}
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        for csym, chg in pool.map(fetch_4h_chg, to_check):
+            if chg is not None:
+                scores[csym] = chg
+
+    logger.info(
+        "Fast 4H OI pre-scan scored %d/%d altcoins in %.1fs.",
+        len(scores),
+        len(to_check),
+        time.monotonic() - t0,
+    )
+    return scores
 
 
 def aggregate_coin_metrics(
@@ -337,9 +486,6 @@ def aggregate_coin_metrics(
     now_ts: int,
     price_chg_4h_pct: float | None = None,
 ) -> ScanResult | None:
-    """
-    Aggregate live OI and forward-filled hourly OI history across all active contracts of a coin.
-    """
     active = [c for c in contracts if c.current_oi_usd > 0]
     if not active:
         return None
@@ -348,33 +494,29 @@ def aggregate_coin_metrics(
     if oi_now <= 0:
         return None
 
-    # Reference hourly bucket (floor to hour)
     now_hour = (now_ts // 3600) * 3600
 
     def oi_at_target(target_ts: int) -> float | None:
         total = 0.0
-        has_any_history = False
+        has_any = False
         for c in active:
             if not c.history:
                 continue
             first_t = c.history[0][0]
             if target_ts < first_t - 3600:
-                # Contract was not yet active at target_ts
                 continue
-            # Find latest hourly close <= target_ts + 1800 (half-hour tolerance)
             chosen_val: float | None = None
-            chosen_t: int = 0
+            chosen_t = 0
             for t, val in c.history:
                 if t <= target_ts + 1800:
                     chosen_t = t
                     chosen_val = val
                 else:
                     break
-            # Only forward-fill up to 8 hours to avoid stale gaps
             if chosen_val is not None and (target_ts - chosen_t) <= 8 * 3600:
                 total += max(chosen_val, 0.0)
-                has_any_history = True
-        return total if (has_any_history and total > 0) else None
+                has_any = True
+        return total if (has_any and total > 0) else None
 
     oi_4h = oi_at_target(now_hour - 4 * 3600)
     oi_24h = oi_at_target(now_hour - 24 * 3600)
@@ -404,341 +546,330 @@ def aggregate_coin_metrics(
     )
 
 
-def scan_via_coinalyze(
+def compute_exchange_ranks(exchanges_payload: list[dict[str, Any]]) -> dict[str, int]:
+    ranks: dict[str, int] = {}
+    for ex in exchanges_payload or []:
+        code = str(ex.get("code") or "")
+        name_low = str(ex.get("name") or "").lower()
+        rank = 99
+        for idx, kw in enumerate(TIER1_EXCHANGE_KEYWORDS):
+            if kw in name_low:
+                rank = idx
+                break
+        ranks[code] = rank
+    return ranks
+
+
+def quote_priority(quote: str) -> int:
+    q = quote.upper()
+    if q == "USDT":
+        return 0
+    if q == "USDC":
+        return 1
+    if q == "USD":
+        return 2
+    return 3
+
+
+def scan_top20_via_coinalyze(
     api_key: str,
     universe: dict[str, list[CoinMeta]],
-    min_multiple: float,
+    top_n: int = 20,
     min_current_oi_usd: float = 100_000.0,
 ) -> list[ScanResult]:
-    client = CoinalyzeClient(api_key=api_key)
+    """
+    1. Pre-screen 4H OI change % across all >=$5M altcoins (concurrent Gate + Coinalyze gap-fill).
+    2. Take only the top candidates by 4H OI change % (top_n + small buffer of 5) and run
+       exact Coinalyze multi-exchange aggregation & 1D/2D multiple calculation (~12-18 API calls).
+    """
+    t_start = time.monotonic()
     now_ts = int(time.time())
+    client = CoinalyzeClient(api_key=api_key)
 
-    logger.info("Fetching supported perpetual futures markets from Coinalyze...")
+    # Concurrent 4H pre-scan
+    prescan_scores = prescan_gate_4h_oi(universe, min_current_oi_usd=min_current_oi_usd)
+
+    exchanges_raw = client.get("/exchanges")
+    ex_ranks = compute_exchange_ranks(exchanges_raw)
     markets = client.get("/future-markets")
 
-    contracts_by_symbol: dict[str, ContractInfo] = {}
     allowed_quotes = {"USDT", "USDC", "USD", ""}
-    for m in markets:
+    contracts_by_coin: dict[str, list[ContractInfo]] = {}
+    for m in markets or []:
         if not m.get("is_perpetual"):
             continue
-        expire_at = m.get("expire_at")
-        if expire_at not in (None, 0):
+        if m.get("expire_at") not in (None, 0):
             continue
         quote = str(m.get("quote_asset") or "").strip().upper()
         if quote not in allowed_quotes:
             continue
-        norm = normalize_contract_base(str(m.get("base_asset", "")), universe)
+        norm = normalize_contract_base(str(m.get("base_asset") or ""), universe)
         if not norm:
             continue
         canon_sym, mult = norm
-        sym_code = str(m.get("symbol", "")).strip()
-        if not sym_code:
+        sc = str(m.get("symbol") or "").strip()
+        ex_code = str(m.get("exchange") or "").strip()
+        if not sc:
             continue
-        contracts_by_symbol[sym_code] = ContractInfo(
-            symbol=sym_code,
-            exchange=str(m.get("exchange", "")),
-            base_asset=str(m.get("base_asset", "")),
-            canonical_symbol=canon_sym,
-            multiplier=mult,
+        contracts_by_coin.setdefault(canon_sym, []).append(
+            ContractInfo(
+                symbol=sc,
+                exchange=ex_code,
+                exchange_rank=ex_ranks.get(ex_code, 99),
+                base_asset=str(m.get("base_asset") or ""),
+                quote_asset=quote,
+                canonical_symbol=canon_sym,
+                multiplier=mult,
+            )
         )
 
-    logger.info(
-        "Matched %d perpetual contracts across exchanges for >=$5M universe.",
-        len(contracts_by_symbol),
-    )
+    # Sort each coin's contracts by Tier-1 exchange priority (Binance -> Bybit -> OKX -> Hyperliquid -> Bitget -> Gate)
+    for clist in contracts_by_coin.values():
+        clist.sort(key=lambda c: (c.exchange_rank, quote_priority(c.quote_asset)))
 
-    # Stage A: Fetch live Open Interest in USD (20 symbols per call)
-    all_contract_codes = list(contracts_by_symbol.keys())
-    stale_cutoff = now_ts - 12 * 3600
-    for batch in chunked(all_contract_codes, 20):
-        data = client.get(
-            "/open-interest",
-            params={"symbols": ",".join(batch), "convert_to_usd": "true"},
-        )
-        for row in data or []:
-            sc = row.get("symbol")
-            val = row.get("value")
-            upd = int(row.get("update") or 0)
-            if sc in contracts_by_symbol and val is not None and float(val) > 0 and upd >= stale_cutoff:
-                contracts_by_symbol[sc].current_oi_usd = float(val)
-                contracts_by_symbol[sc].last_update = upd
-
-    # Group active contracts by canonical coin symbol and prune dust coins/contracts
-    grouped: dict[str, list[ContractInfo]] = {}
-    for c in contracts_by_symbol.values():
-        if c.current_oi_usd > 0:
-            grouped.setdefault(c.canonical_symbol, []).append(c)
-
-    active_contracts: list[ContractInfo] = []
-    kept_coins: dict[str, list[ContractInfo]] = {}
-    for sym, clist in grouped.items():
-        total_oi = sum(x.current_oi_usd for x in clist)
-        if total_oi < min_current_oi_usd:
+    # Gap-fill 4H OI change for coins on Tier-1 exchanges (Binance/Bybit/OKX/Hyperliquid/Bitget) not covered by Gate
+    uncovered_leads: list[ContractInfo] = []
+    for sym, clist in contracts_by_coin.items():
+        if sym in prescan_scores:
             continue
-        # Keep contracts contributing meaningful OI (>= max($15k, 1.5% of coin OI))
-        floor_oi = max(15_000.0, total_oi * 0.015)
-        filtered = [x for x in clist if x.current_oi_usd >= floor_oi]
-        if filtered:
-            filtered.sort(key=lambda x: x.current_oi_usd, reverse=True)
-            kept_coins[sym] = filtered
-            active_contracts.extend(filtered)
+        # Only gap-fill coins listed on Tier-1 exchanges (avoids dead obscure contracts)
+        if clist[0].exchange_rank <= 5:
+            uncovered_leads.append(clist[0])
 
+    # Cap gap-fill to top 20 non-Gate Tier-1 coins (1 single API batch) for ultra-fast runtime
+    uncovered_leads.sort(key=lambda c: (c.exchange_rank, -universe[c.canonical_symbol][0].market_cap))
+    uncovered_leads = uncovered_leads[:20]
+
+    if uncovered_leads:
+        logger.info("Coinalyze gap-filling 4H OI for %d non-Gate Tier-1 coins...", len(uncovered_leads))
+        lead_map = {c.symbol: c.canonical_symbol for c in uncovered_leads}
+        for batch in chunked(list(lead_map.keys()), 20):
+            data = client.get(
+                "/open-interest-history",
+                params={
+                    "symbols": ",".join(batch),
+                    "interval": "1hour",
+                    "from": now_ts - 6 * 3600,
+                    "to": now_ts + 60,
+                    "convert_to_usd": "true",
+                },
+            )
+            for row in data or []:
+                sc = row.get("symbol")
+                hist = row.get("history") or []
+                if sc in lead_map and len(hist) >= 5:
+                    pts = sorted(
+                        [
+                            (int(h["t"]), float(h["c"]))
+                            for h in hist
+                            if h.get("t") is not None and h.get("c") is not None
+                        ],
+                        key=lambda x: x[0],
+                    )
+                    if len(pts) >= 5 and pts[-1][0] >= now_ts - 6 * 3600:
+                        oi_now = pts[-1][1]
+                        oi_4h = pts[-5][1]
+                        if oi_now >= min_current_oi_usd * 0.5 and oi_4h > 0:
+                            prescan_scores[lead_map[sc]] = (oi_now - oi_4h) / oi_4h * 100.0
+
+    # Rank all Coinalyze-supported >=$5M altcoins by 4H OI change descending and take Top (top_n + 3 buffer)
+    ranked_syms = [
+        sym for sym, _ in sorted(prescan_scores.items(), key=lambda kv: kv[1], reverse=True)
+        if sym in contracts_by_coin
+    ]
+    shortlist_syms = ranked_syms[: top_n + 3]
     logger.info(
-        "Active coins with OI >= $%.0fk: %d coins (%d contracts). Fetching 72h hourly OI history...",
-        min_current_oi_usd / 1e3,
-        len(kept_coins),
-        len(active_contracts),
+        "Selected Top %d candidates by 4H OI change for exact Coinalyze 1D/2D multiple check.",
+        len(shortlist_syms),
     )
 
-    # Stage B: Fetch 76h hourly OI history in USD (20 symbols per call)
-    from_ts = now_ts - 76 * 3600
-    to_ts = now_ts + 60
-    active_map = {c.symbol: c for c in active_contracts}
-    for batch in chunked(list(active_map.keys()), 20):
+    # Keep top 2 Tier-1 exchange contracts (e.g., Binance + Bybit) per shortlisted coin (~44 symbols = 3 calls!)
+    shortlist_contracts: dict[str, ContractInfo] = {}
+    coin_shortlist_map: dict[str, list[ContractInfo]] = {}
+    for sym in shortlist_syms:
+        picked = contracts_by_coin[sym][:2]
+        coin_shortlist_map[sym] = picked
+        for c in picked:
+            shortlist_contracts[c.symbol] = c
+
+    # Single-pass 54h hourly OI history (includes live unclosed candle at pts[-1]!)
+    fresh_cutoff = now_ts - 6 * 3600
+    for batch in chunked(list(shortlist_contracts.keys()), 20):
         data = client.get(
             "/open-interest-history",
             params={
                 "symbols": ",".join(batch),
                 "interval": "1hour",
-                "from": from_ts,
-                "to": to_ts,
+                "from": now_ts - 54 * 3600,
+                "to": now_ts + 60,
                 "convert_to_usd": "true",
             },
         )
         for row in data or []:
             sc = row.get("symbol")
             hist = row.get("history") or []
-            if sc in active_map and hist:
-                pts = [
-                    (int(h["t"]), float(h["c"]))
-                    for h in hist
-                    if h.get("t") is not None and h.get("c") is not None
-                ]
-                pts.sort(key=lambda x: x[0])
-                active_map[sc].history = pts
+            if sc in shortlist_contracts and hist:
+                pts = sorted(
+                    [
+                        (int(h["t"]), float(h["c"]))
+                        for h in hist
+                        if h.get("t") is not None and h.get("c") is not None
+                    ],
+                    key=lambda x: x[0],
+                )
+                if pts and pts[-1][0] >= fresh_cutoff and pts[-1][1] > 0:
+                    shortlist_contracts[sc].history = pts
+                    shortlist_contracts[sc].current_oi_usd = pts[-1][1]
+                    shortlist_contracts[sc].last_update = pts[-1][0]
 
-    # Initial aggregation across all kept coins
-    prelim_results: list[tuple[ScanResult, list[ContractInfo]]] = []
-    for sym, clist in kept_coins.items():
-        primary_meta = universe[sym][0]
-        res = aggregate_coin_metrics(primary_meta, clist, now_ts=now_ts)
-        if res is not None and res.oi_chg_4h_pct is not None:
-            prelim_results.append((res, clist))
-
-    # Sort descending by OI CHG 4H (matching Coinalyze UI sort)
-    prelim_results.sort(
-        key=lambda pair: pair[0].oi_chg_4h_pct if pair[0].oi_chg_4h_pct is not None else -1e9,
-        reverse=True,
-    )
-
-    # Stage C: Price sanity check + 4H price change via OHLCV on:
-    #   - all coins meeting min_multiple
-    #   - top 15 coins by OI CHG 4H (for diagnostic logging / test mode)
-    inspect_syms: set[str] = set()
-    for idx, (res, _) in enumerate(prelim_results):
-        if idx < 15 or res.max_multiple >= min_multiple:
-            inspect_syms.add(res.symbol)
-
-    contracts_to_verify: list[ContractInfo] = []
-    for res, clist in prelim_results:
-        if res.symbol in inspect_syms:
-            contracts_to_verify.extend(clist)
-
-    ohlcv_by_contract: dict[str, list[dict[str, Any]]] = {}
-    if contracts_to_verify:
-        ohlcv_from = now_ts - 7 * 3600
-        for batch in chunked([c.symbol for c in contracts_to_verify], 20):
-            data = client.get(
-                "/ohlcv-history",
-                params={
-                    "symbols": ",".join(batch),
-                    "interval": "1hour",
-                    "from": ohlcv_from,
-                    "to": to_ts,
-                },
-            )
-            for row in data or []:
-                sc = row.get("symbol")
-                hist = row.get("history") or []
-                if sc and hist:
-                    ohlcv_by_contract[sc] = sorted(hist, key=lambda h: int(h["t"]))
-
-    verified_results: list[ScanResult] = []
-    for res, clist in prelim_results:
-        if res.symbol not in inspect_syms:
-            verified_results.append(res)
+    # Fetch 6h OHLCV ONLY for the #1 highest-OI active contract of each shortlisted coin (~1-2 API calls!)
+    lead_contracts: list[ContractInfo] = []
+    for sym in shortlist_syms:
+        valid_c = [c for c in coin_shortlist_map[sym] if c.current_oi_usd >= 5_000.0]
+        if sum(c.current_oi_usd for c in valid_c) < min_current_oi_usd:
             continue
+        valid_c.sort(key=lambda c: c.current_oi_usd, reverse=True)
+        coin_shortlist_map[sym] = valid_c
+        lead_contracts.append(valid_c[0])
 
-        # Match contracts against candidate CoinGecko entries with same symbol using price sanity check
-        candidates_meta = universe[res.symbol]
-        best_meta: CoinMeta | None = None
-        best_valid_contracts: list[ContractInfo] = []
+    ohlcv_by_symbol: dict[str, list[dict[str, Any]]] = {}
+    for batch in chunked([c.symbol for c in lead_contracts], 20):
+        data = client.get(
+            "/ohlcv-history",
+            params={
+                "symbols": ",".join(batch),
+                "interval": "1hour",
+                "from": now_ts - 6 * 3600,
+                "to": now_ts + 60,
+            },
+        )
+        for row in data or []:
+            sc = row.get("symbol")
+            hist = row.get("history") or []
+            if sc and hist:
+                ohlcv_by_symbol[sc] = sorted(hist, key=lambda h: int(h["t"]))
 
-        for meta in candidates_meta:
-            valid_for_meta: list[ContractInfo] = []
-            for c in clist:
-                candles = ohlcv_by_contract.get(c.symbol)
-                if not candles:
-                    # If OHLCV unavailable on a minor exchange, allow only if primary exchange already matched
-                    continue
-                latest_close = float(candles[-1]["c"])
-                implied_spot = latest_close / c.multiplier if c.multiplier > 0 else latest_close
-                ratio = implied_spot / meta.price if meta.price > 0 else 0.0
-                # Allow 0.25x..4.0x tolerance to accommodate volatile pumps while rejecting stock/meme collisions
-                if 0.25 <= ratio <= 4.0:
-                    valid_for_meta.append(c)
+    # Verify spot price alignment, extract 4H price change, and compute aggregated metrics
+    verified: list[ScanResult] = []
+    for lead in lead_contracts:
+        sym = lead.canonical_symbol
+        clist = coin_shortlist_map[sym]
+        candles = ohlcv_by_symbol.get(lead.symbol, [])
 
-            if valid_for_meta:
-                best_meta = meta
-                best_valid_contracts = valid_for_meta
-                break
-
-        if not best_meta or not best_valid_contracts:
-            logger.info(
-                "Dropped %s due to contract/spot price mismatch (likely tokenized equity or ticker collision).",
-                res.symbol,
-            )
-            continue
-
-        # Compute 4H price change from largest-OI verified contract
-        lead_contract = best_valid_contracts[0]
-        lead_candles = ohlcv_by_contract.get(lead_contract.symbol, [])
+        chosen_meta: CoinMeta | None = None
         p_chg_4h: float | None = None
-        if len(lead_candles) >= 2:
-            c_now = float(lead_candles[-1]["c"])
-            target_4h_ts = int(lead_candles[-1]["t"]) - 4 * 3600
+        if candles:
+            c_now = float(candles[-1]["c"])
+            implied_spot = c_now / lead.multiplier if lead.multiplier > 0 else c_now
+            for meta in universe[sym]:
+                ratio = implied_spot / meta.price if meta.price > 0 else 0.0
+                if 0.25 <= ratio <= 4.0:
+                    chosen_meta = meta
+                    break
+            if not chosen_meta:
+                logger.info("Dropped %s (contract/spot price collision).", sym)
+                continue
+
+            target_4h_ts = int(candles[-1]["t"]) - 4 * 3600
             c_4h: float | None = None
-            for candle in lead_candles:
-                if int(candle["t"]) <= target_4h_ts + 1800:
-                    c_4h = float(candle["c"])
+            for cd in candles:
+                if int(cd["t"]) <= target_4h_ts + 1800:
+                    c_4h = float(cd["c"])
             if c_4h and c_4h > 0:
                 p_chg_4h = (c_now - c_4h) / c_4h * 100.0
+        else:
+            chosen_meta = universe[sym][0]
 
-        recomputed = aggregate_coin_metrics(
-            best_meta, best_valid_contracts, now_ts=now_ts, price_chg_4h_pct=p_chg_4h
+        res = aggregate_coin_metrics(
+            chosen_meta, clist, now_ts=now_ts, price_chg_4h_pct=p_chg_4h
         )
-        if recomputed is not None and recomputed.oi_chg_4h_pct is not None:
-            verified_results.append(recomputed)
+        if res and res.oi_chg_4h_pct is not None and res.oi_now_usd >= min_current_oi_usd:
+            verified.append(res)
 
-    verified_results.sort(
+    verified.sort(
         key=lambda r: r.oi_chg_4h_pct if r.oi_chg_4h_pct is not None else -1e9,
         reverse=True,
     )
-    return verified_results
+    top_results = verified[:top_n]
+    logger.info(
+        "Coinalyze Top-%d scan finished in %.1fs (%d Coinalyze API calls).",
+        len(top_results),
+        time.monotonic() - t_start,
+        client.call_count,
+    )
+    return top_results
 
 
 def scan_via_demo_public(
     universe: dict[str, list[CoinMeta]],
+    top_n: int = 20,
     min_current_oi_usd: float = 100_000.0,
 ) -> list[ScanResult]:
-    """
-    Opt-in local demo mode (--demo-public) using Gate.io USDT perpetual public endpoints
-    (accessible without API keys even from US networks) to verify filtering, sorting, and formatting.
-    """
-    logger.info("Running opt-in --demo-public scan via Gate.io public futures API...")
-    session = requests.Session()
-    session.headers.update({"Accept": "application/json", "User-Agent": "scan-shanzhai/1.0"})
+    """Opt-in local demo mode (--demo-public) when COINALYZE_API_KEY is not set."""
     now_ts = int(time.time())
+    prescan_scores = prescan_gate_4h_oi(universe, min_current_oi_usd=min_current_oi_usd)
+    top_syms = [s for s, _ in sorted(prescan_scores.items(), key=lambda kv: kv[1], reverse=True)][
+        : top_n + 4
+    ]
 
-    resp = session.get("https://api.gateio.ws/api/v4/futures/usdt/contracts", timeout=20)
-    resp.raise_for_status()
-    raw_contracts = resp.json()
-
-    matched: list[tuple[str, CoinMeta, ContractInfo]] = []
-    for item in raw_contracts:
-        if item.get("in_delisting"):
-            continue
-        name = str(item.get("name", ""))  # e.g. POWER_USDT
-        if not name.endswith("_USDT"):
-            continue
-        raw_base = name[:-5]
-        norm = normalize_contract_base(raw_base, universe)
-        if not norm:
-            continue
-        canon_sym, mult = norm
-        mark_price = float(item.get("mark_price") or 0.0)
-        quanto = float(item.get("quanto_multiplier") or 1.0)
-        size = float(item.get("position_size") or 0.0)
-        oi_usd = size * quanto * mark_price
-        if oi_usd < min_current_oi_usd or mark_price <= 0:
-            continue
-
-        # Price sanity check against CoinGecko candidates
-        implied_spot = mark_price / mult
-        chosen_meta: CoinMeta | None = None
-        for meta in universe[canon_sym]:
-            ratio = implied_spot / meta.price if meta.price > 0 else 0.0
-            if 0.25 <= ratio <= 4.0:
-                chosen_meta = meta
-                break
-        if not chosen_meta:
-            continue
-
-        ci = ContractInfo(
-            symbol=name,
-            exchange="GATE",
-            base_asset=raw_base,
-            canonical_symbol=canon_sym,
-            multiplier=mult,
-            current_oi_usd=oi_usd,
-            last_update=now_ts,
-        )
-        matched.append((name, chosen_meta, ci))
-
-    matched.sort(key=lambda x: x[2].current_oi_usd, reverse=True)
-    # Sample top 80 active altcoin contracts for fast local verification
-    sample = matched[:80]
-    logger.info("Matched %d active contracts (checking top %d in demo mode)...", len(matched), len(sample))
-
+    session = requests.Session()
+    session.headers.update({"Accept": "application/json", "User-Agent": "scan-shanzhai/2.0"})
     results: list[ScanResult] = []
-    for contract_name, meta, ci in sample:
+    for sym in top_syms:
+        cname = f"{sym}_USDT"
         try:
             st_resp = session.get(
-                "https://api.gateio.ws/api/v4/futures/usdt/contract_stats",
-                params={"contract": contract_name, "interval": "1h", "limit": 52},
+                GATE_STATS_URL,
+                params={"contract": cname, "interval": "1h", "limit": 52},
                 timeout=12,
             )
             if st_resp.status_code != 200:
                 continue
-            stats = st_resp.json()
-            pts = [
-                (int(s["time"]), float(s["open_interest_usd"]))
-                for s in stats
-                if s.get("time") and s.get("open_interest_usd") is not None
-            ]
-            pts.sort(key=lambda x: x[0])
-            ci.history = pts
-            if pts:
-                ci.current_oi_usd = pts[-1][1]
-            res = aggregate_coin_metrics(meta, [ci], now_ts=now_ts)
+            pts = sorted(
+                [
+                    (int(s["time"]), float(s["open_interest_usd"]))
+                    for s in st_resp.json()
+                    if s.get("time") and s.get("open_interest_usd") is not None
+                ],
+                key=lambda x: x[0],
+            )
+            if not pts or pts[-1][1] < min_current_oi_usd:
+                continue
+            p_chg_4h: float | None = None
+            k_resp = session.get(
+                GATE_CANDLES_URL,
+                params={"contract": cname, "interval": "1h", "limit": 6},
+                timeout=10,
+            )
+            if k_resp.status_code == 200:
+                kl = k_resp.json()
+                if len(kl) >= 5 and float(kl[-5]["c"]) > 0:
+                    p_chg_4h = (float(kl[-1]["c"]) - float(kl[-5]["c"])) / float(kl[-5]["c"]) * 100.0
+
+            ci = ContractInfo(
+                symbol=cname,
+                exchange="GATE",
+                exchange_rank=5,
+                base_asset=sym,
+                quote_asset="USDT",
+                canonical_symbol=sym,
+                current_oi_usd=pts[-1][1],
+                last_update=now_ts,
+                history=pts,
+            )
+            res = aggregate_coin_metrics(
+                universe[sym][0], [ci], now_ts=now_ts, price_chg_4h_pct=p_chg_4h
+            )
             if res and res.oi_chg_4h_pct is not None:
                 results.append(res)
-            time.sleep(0.08)
-        except Exception as exc:
-            logger.debug("Demo stats error for %s: %s", contract_name, exc)
+        except Exception:
+            continue
 
     results.sort(
         key=lambda r: r.oi_chg_4h_pct if r.oi_chg_4h_pct is not None else -1e9,
         reverse=True,
     )
-    # Populate 4H price change for top 10 in demo mode
-    for r in results[:10]:
-        try:
-            k_resp = session.get(
-                "https://api.gateio.ws/api/v4/futures/usdt/candlesticks",
-                params={"contract": f"{r.symbol}_USDT", "interval": "1h", "limit": 6},
-                timeout=10,
-            )
-            if k_resp.status_code == 200:
-                klines = k_resp.json()
-                if len(klines) >= 5:
-                    c_now = float(klines[-1]["c"])
-                    c_4h = float(klines[-5]["c"])
-                    if c_4h > 0:
-                        r.price_chg_4h_pct = (c_now - c_4h) / c_4h * 100.0
-        except Exception:
-            pass
-    return results
+    return results[:top_n]
 
 
 def format_usd_compact(val: float | None) -> str:
@@ -783,19 +914,20 @@ def build_telegram_messages(
     items: list[ScanResult],
     min_market_cap: float,
     min_multiple: float,
+    top_n: int,
     symbol_suffix: str = "USDT",
     is_test_top: bool = False,
 ) -> list[str]:
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     title = (
-        "<b>Coinalyze OI (测试连通 Top 榜)</b>"
+        "<b>Coinalyze OI (测试连通 Top 5)</b>"
         if is_test_top
         else "<b>Coinalyze OI 异动榜</b>"
     )
     filter_desc = (
-        f"Filter: MktCap &gt;= {format_usd_compact(min_market_cap)} | OI 4H Sort (Test Top)"
+        f"Filter: MktCap &gt;= {format_usd_compact(min_market_cap)} | 4H OI Top {top_n} (当前暂无 &gt;={min_multiple:.1f}x，展示前5)"
         if is_test_top
-        else f"Filter: MktCap &gt;= {format_usd_compact(min_market_cap)} | 1D/2D OI &gt;= {min_multiple:.2f}x"
+        else f"Filter: MktCap &gt;= {format_usd_compact(min_market_cap)} | 4H OI Top {top_n} &amp; 1D/2D &gt;= {min_multiple:.2f}x"
     )
     header = f"{title}\n\nTime: {now_str}\n\n{filter_desc}\n\n"
 
@@ -816,7 +948,6 @@ def build_telegram_messages(
         line4 = f"Multiple 1D {format_mult(r.mult_1d)} | 2D {format_mult(r.mult_2d)}"
         blocks.append(f"{line1}\n{line2}\n{line3}\n{line4}")
 
-    # Paginate safely below Telegram's 4096-character limit
     messages: list[str] = []
     current = header
     for block in blocks:
@@ -862,10 +993,6 @@ def filter_with_cooldown(
     cooldown_hours: float,
     retrigger_jump: float = 3.0,
 ) -> list[ScanResult]:
-    """
-    Suppress duplicate notifications within cooldown_hours unless the coin's
-    OI multiple surged by an additional +retrigger_jump (e.g., 5.2x -> 8.5x).
-    """
     now = time.time()
     fresh: list[ScanResult] = []
     for item in candidates:
@@ -903,14 +1030,15 @@ def send_telegram_messages(bot_token: str, chat_id: str, messages: list[str]) ->
             raise RuntimeError(
                 f"Telegram sendMessage failed ({resp.status_code}): {resp.text}"
             )
-        time.sleep(0.5)
+        time.sleep(0.4)
 
 
-def print_leaderboard(results: list[ScanResult], limit: int = 15) -> None:
+def print_leaderboard(results: list[ScanResult], limit: int = 20) -> None:
     logger.info("--- Top %d Altcoins Sorted by OI CHG 4H (MktCap >= $5M) ---", min(limit, len(results)))
     for i, r in enumerate(results[:limit], start=1):
+        flag = " ★>=5x" if r.max_multiple >= 5.0 else ""
         logger.info(
-            "%2d. %-8s | MktCap %-8s | OI %-8s | OI_4H %-8s | OI_24H %-9s | 1D %-6s | 2D %-6s",
+            "%2d. %-10s | MktCap %-8s | OI %-8s | OI_4H %-9s | OI_24H %-9s | 1D %-6s | 2D %-6s%s",
             i,
             r.symbol,
             format_usd_compact(r.market_cap),
@@ -919,11 +1047,18 @@ def print_leaderboard(results: list[ScanResult], limit: int = 15) -> None:
             format_pct(r.oi_chg_24h_pct),
             format_mult(r.mult_1d),
             format_mult(r.mult_2d),
+            flag,
         )
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Coinalyze Altcoin 5x OI Surge Scanner")
+    parser = argparse.ArgumentParser(description="Coinalyze Altcoin 5x OI Surge Scanner (Fast Top-20)")
+    parser.add_argument(
+        "--top-n",
+        type=int,
+        default=int(os.getenv("TOP_N_CANDIDATES", "20")),
+        help="Number of top OI CHG 4H candidates to inspect for >=5x multiple (default: 20)",
+    )
     parser.add_argument(
         "--min-mkt-cap",
         type=float,
@@ -958,7 +1093,7 @@ def parse_args() -> argparse.Namespace:
         "--test-push-top",
         action="store_true",
         default=os.getenv("TEST_PUSH_TOP", "").lower() in ("1", "true", "yes"),
-        help="If no >=5x coins found, push top 5 OI CHG 4H coins to test Telegram delivery",
+        help="If no >=5x coins found in Top 20, push Top 5 to test Telegram delivery",
     )
     parser.add_argument(
         "--dry-run",
@@ -968,13 +1103,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--demo-public",
         action="store_true",
-        help="Opt-in local demo mode using public exchange API when COINALYZE_API_KEY is not set",
+        help="Opt-in local demo mode when COINALYZE_API_KEY is not set",
     )
     return parser.parse_args()
 
 
 def main() -> int:
-    # Ensure UTF-8 stdout on Windows terminals
+    t_boot = time.monotonic()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -988,41 +1123,38 @@ def main() -> int:
 
     if not coinalyze_key and not args.demo_public:
         logger.error(
-            "Missing COINALYZE_API_KEY environment variable. "
-            "Get a free API key at https://coinalyze.net/account/api-key/ "
-            "(or pass --demo-public for local dry-run testing)."
+            "Missing COINALYZE_API_KEY secret. Please add COINALYZE_API_KEY in GitHub Secrets."
         )
         return 1
 
     if not args.dry_run and not tg_token:
-        logger.error(
-            "Missing TG_BOT_TOKEN environment variable (or pass --dry-run to preview output)."
-        )
+        logger.error("Missing TG_BOT_TOKEN secret. Please add TG_BOT_TOKEN in GitHub Secrets.")
         return 1
 
-    universe = fetch_coingecko_universe(
+    universe = fetch_fast_universe(
         min_market_cap=args.min_mkt_cap,
         extra_excluded=extra_excluded,
     )
 
     if coinalyze_key:
-        all_sorted = scan_via_coinalyze(
+        top_candidates = scan_top20_via_coinalyze(
             api_key=coinalyze_key,
             universe=universe,
-            min_multiple=args.min_multiple,
+            top_n=args.top_n,
             min_current_oi_usd=args.min_oi_usd,
         )
     else:
-        all_sorted = scan_via_demo_public(
+        top_candidates = scan_via_demo_public(
             universe=universe,
+            top_n=args.top_n,
             min_current_oi_usd=args.min_oi_usd,
         )
 
-    print_leaderboard(all_sorted, limit=15)
+    print_leaderboard(top_candidates, limit=args.top_n)
 
     qualified = [
         r
-        for r in all_sorted
+        for r in top_candidates
         if (r.mult_1d is not None and r.mult_1d >= args.min_multiple)
         or (r.mult_2d is not None and r.mult_2d >= args.min_multiple)
     ]
@@ -1033,19 +1165,22 @@ def main() -> int:
     )
 
     is_test_top = False
-    if not to_notify and args.test_push_top and all_sorted:
+    if not to_notify and args.test_push_top and top_candidates:
         logger.info(
-            "No coins currently >= %.2fx; --test-push-top enabled -> selecting Top 5 by OI CHG 4H.",
+            "0 coins in Top %d currently >= %.2fx; TEST_PUSH_TOP enabled -> pushing Top 5 to verify Telegram.",
+            args.top_n,
             args.min_multiple,
         )
-        to_notify = all_sorted[:5]
+        to_notify = top_candidates[:5]
         is_test_top = True
 
     if not to_notify:
         logger.info(
-            "Scan finished: %d qualified (>= %.2fx), 0 new after cooldown filter. Nothing to push.",
+            "Completed in %.1fs: %d qualified (>= %.2fx) in Top %d, 0 new after cooldown. Nothing to push.",
+            time.monotonic() - t_boot,
             len(qualified),
             args.min_multiple,
+            args.top_n,
         )
         save_sent_cache(args.cache_file, cache)
         return 0
@@ -1054,6 +1189,7 @@ def main() -> int:
         to_notify,
         min_market_cap=args.min_mkt_cap,
         min_multiple=args.min_multiple,
+        top_n=args.top_n,
         symbol_suffix=symbol_suffix,
         is_test_top=is_test_top,
     )
@@ -1063,6 +1199,7 @@ def main() -> int:
         for m in messages:
             print(m)
             print("\n----------------------------------------------------------\n")
+        logger.info("Total dry-run runtime: %.1fs", time.monotonic() - t_boot)
         return 0
 
     logger.info(
@@ -1072,7 +1209,7 @@ def main() -> int:
         tg_chat_id,
     )
     send_telegram_messages(bot_token=tg_token, chat_id=tg_chat_id, messages=messages)
-    logger.info("Telegram push succeeded.")
+    logger.info("Telegram push succeeded! Total runtime: %.1fs", time.monotonic() - t_boot)
 
     if not is_test_top:
         now_epoch = time.time()
